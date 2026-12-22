@@ -70,6 +70,7 @@ def get_woocommerce_order(order_id):
     try:
         response = requests.get(base_url, params=params, headers=headers, timeout=10)
         if response.status_code == 200:
+            response.encoding = "utf-8-sig"
             return response.json()
         if response.status_code == 404:
             return "NOT_FOUND"
