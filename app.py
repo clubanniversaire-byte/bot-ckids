@@ -19,6 +19,7 @@ ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID")
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "MY_SECRET_TOKEN_123")
 ADMIN_PHONE = os.environ.get("ADMIN_PHONE")
+CLEAN_ADMIN_PHONE = "".join(filter(str.isdigit, str(ADMIN_PHONE or "")))
 GOOGLE_SHEET_URL = os.environ.get("GOOGLE_SHEET_URL")
 GRAPH_API_VERSION = os.environ.get("GRAPH_API_VERSION", "v25.0")
 WATCH_VIDEO_URL = os.environ.get("WATCH_VIDEO_URL", "").strip()
@@ -32,6 +33,8 @@ FINAL_THANK_YOU_MSG = "Merci pour votre message ! Nous vous recontacterons très
 
 USER_STATES = {}
 PROCESSED_MESSAGE_IDS = set()
+# מיפוי בין מזהה הודעת וואטסאפ שנשלחה לאדמין (wamid) למספר הטלפון של הלקוח
+ADMIN_TICKET_MAP = {}
 
 TRACKING_REGEX = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2}\d{9}[A-Z]{2})(?![A-Za-z0-9])", re.IGNORECASE)
 TRACKING_URL_REGEX = re.compile(r"listeNumerosLT=([A-Za-z0-9]+)", re.IGNORECASE)
@@ -344,14 +347,15 @@ def send_whatsapp_list(to, body_text, button_text, section_title, rows):
 
 
 def send_whatsapp_message(to, text):
-    if not ACCESS_TOKEN or not PHONE_NUMBER_ID:
-        print("WhatsApp Config Error: Missing ACCESS_TOKEN or PHONE_NUMBER_ID", flush=True)
-        return False
+    clean_to = "".join(filter(str.isdigit, str(to or "")))
+    if not ACCESS_TOKEN or not PHONE_NUMBER_ID or not clean_to:
+        print("WhatsApp Config Error: Missing ACCESS_TOKEN, PHONE_NUMBER_ID or to", flush=True)
+        return None
     url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{PHONE_NUMBER_ID}/messages"
     headers = {"Authorization": f"Bearer {ACCESS_TOKEN}", "Content-Type": "application/json"}
     payload = {
         "messaging_product": "whatsapp",
-        "to": to,
+        "to": clean_to,
         "type": "text",
         "text": {"body": text}
     }
@@ -359,11 +363,11 @@ def send_whatsapp_message(to, text):
         res = requests.post(url, json=payload, headers=headers, timeout=10)
         if res.status_code >= 400:
             print(f"WhatsApp Text API Error ({res.status_code}): {res.text}", flush=True)
-            return False
-        return True
+            return None
+        return res.json().get("messages", [{}])[0].get("id")
     except Exception as e:
         print(f"Erreur de connexion WhatsApp (text): {e}", flush=True)
-        return False
+        return None
 
 
 def send_whatsapp_video(to, video_url, caption=""):
@@ -438,6 +442,14 @@ def send_whatsapp_template(to, template_name, variables):
         return None
 
 
+def register_admin_map(msg_id, client_phone):
+    if msg_id and client_phone:
+        ADMIN_TICKET_MAP[msg_id] = client_phone
+        if len(ADMIN_TICKET_MAP) > 500:
+            oldest_key = next(iter(ADMIN_TICKET_MAP))
+            ADMIN_TICKET_MAP.pop(oldest_key, None)
+
+
 def process_completed_ticket(from_number, ticket):
     """עיבוד הפנייה: שליחת JSON שטוח ונקי לגוגל שיטס והתראת תבנית וואטסאפ למנהל"""
     ticket["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -467,8 +479,9 @@ def process_completed_ticket(from_number, ticket):
     time.sleep(1)
 
     print(f"Ticket completed. ADMIN_PHONE={ADMIN_PHONE!r}", flush=True)
-    if ADMIN_PHONE:
-        send_whatsapp_template(ADMIN_PHONE, "admin_alert_ticket", variables)
+    if CLEAN_ADMIN_PHONE:
+        alert_msg_id = send_whatsapp_template(CLEAN_ADMIN_PHONE, "admin_alert_ticket", variables)
+        register_admin_map(alert_msg_id, from_number)
 
 
 def submit_defect_ticket_bg(phone, usr_data, media_id, host_url, description):
@@ -600,6 +613,27 @@ def message_received():
 
     text_lower = text_body.lower()
 
+    # ==========================================
+    # מענה ישיר מהאדמין ללקוח (Reply על התראה או על הודעת לקוח)
+    # ==========================================
+    context_id = message.get("context", {}).get("id")
+    if CLEAN_ADMIN_PHONE and from_number == CLEAN_ADMIN_PHONE and context_id in ADMIN_TICKET_MAP:
+        target_client = ADMIN_TICKET_MAP[context_id]
+        if text_lower in ["/close", "close", "סגור"]:
+            USER_STATES[target_client] = {"state": "MAIN_MENU", "data": {}}
+            send_whatsapp_message(CLEAN_ADMIN_PHONE, f"🔒 השיחה הישירה עם {target_client} נסגרה. הלקוח חזר לתפריט הבוט.")
+        elif text_body:
+            sent_id = send_whatsapp_message(target_client, text_body)
+            if sent_id:
+                existing_data = USER_STATES.get(target_client, {}).get("data", {})
+                USER_STATES[target_client] = {"state": "ADMIN_CHAT", "data": existing_data}
+                send_whatsapp_message(CLEAN_ADMIN_PHONE, f"✅ נשלח ללקוח ({target_client}).")
+            else:
+                send_whatsapp_message(CLEAN_ADMIN_PHONE, f"❌ שגיאה בשליחה ללקוח ({target_client}).")
+        else:
+            send_whatsapp_message(CLEAN_ADMIN_PHONE, "⚠️ ניתן לענות ללקוח בהודעת טקסט בלבד.")
+        return make_response("EVENT_RECEIVED", 200)
+
     if text_lower in ["debut", "début", "start", "menu", "menu principal", "bonjour"] or reply_id == "go_main_menu":
         send_main_menu(from_number)
         return make_response("EVENT_RECEIVED", 200)
@@ -610,6 +644,26 @@ def message_received():
 
     current_state = USER_STATES[from_number]["state"]
     user_data = USER_STATES[from_number]["data"]
+
+    # ==========================================
+    # שיחה ישירה: הלקוח עונה להודעת האדמין -> מועבר לאדמין בוואטסאפ
+    # ==========================================
+    if current_state == "ADMIN_CHAT":
+        if CLEAN_ADMIN_PHONE:
+            if text_body:
+                fwd_text = f"💬 תשובה מהלקוח ({from_number}):\n{text_body}"
+            elif message.get("type") == "image":
+                caption = (message["image"].get("caption") or "").strip()
+                media_url = download_whatsapp_media(message["image"]["id"], normalize_public_host(request.host_url))
+                fwd_text = f"💬 הלקוח ({from_number}) שלח תמונה:\n{media_url}"
+                if caption:
+                    fwd_text += f"\nכיתוב: {caption}"
+            else:
+                fwd_text = f"💬 הלקוח ({from_number}) שלח הודעה מסוג {message.get('type')}."
+
+            fwd_msg_id = send_whatsapp_message(CLEAN_ADMIN_PHONE, fwd_text)
+            register_admin_map(fwd_msg_id, from_number)
+        return make_response("EVENT_RECEIVED", 200)
 
     # 1. Menu Principal
     if current_state == "MAIN_MENU":
@@ -692,18 +746,6 @@ def message_received():
             if raw_status_lower in ("completed", "shipped", "expediee", "expédiée") or not is_bovini_order:
                 notes = notes if notes is not None else get_woocommerce_order_notes(order_id)
                 tracking_number = extract_tracking_number(order_id, order_info, notes=notes)
-                if raw_status_lower == "completed" and not tracking_number:
-                    meta_list = order_info.get("meta_data") or []
-                    meta_keys = [m.get("key") for m in meta_list]
-                    bw_val = next((m.get("value") for m in meta_list if m.get("key") == "bw_parcel_point"), None)
-                    shipping_lines = order_info.get("shipping_lines") or []
-                    print(f"Order #{order_id} completed without tracking. meta_keys={meta_keys}", flush=True)
-                    print(f"Order #{order_id} shipping_lines={str(shipping_lines)[:400]}", flush=True)
-                    print(f"Order #{order_id} bw_parcel_point={str(bw_val)[:400]}", flush=True)
-                    print(f"Order #{order_id} notes_count={len(notes)}", flush=True)
-                    for i, n in enumerate(notes):
-                        note_txt = str(n.get("note", "")).replace("\n", " ")
-                        print(f"  NOTE {i}: {note_txt[:250]}", flush=True)
 
             user_data["order_id"] = order_id
             user_data["customer_email"] = customer_email
@@ -735,6 +777,10 @@ def message_received():
                 success_msg += (
                     f"\n🚚 *Numéro de suivi :* {tracking_number}\n"
                     f"🔗 Suivre mon colis :\n{tracking_url}\n"
+                )
+            elif raw_status_lower == "completed" and not is_bovini_order:
+                success_msg += (
+                    "\n🚚 Votre colis a été expédié. Vous trouverez le lien de suivi dans l'email envoyé par Chronopost ou dans votre espace *Mon compte*.\n"
                 )
 
             if is_bovini_status:
