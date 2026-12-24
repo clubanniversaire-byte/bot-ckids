@@ -33,7 +33,7 @@ FINAL_THANK_YOU_MSG = "Merci pour votre message ! Nous vous recontacterons très
 USER_STATES = {}
 PROCESSED_MESSAGE_IDS = set()
 
-TRACKING_REGEX = re.compile(r"\b([A-Z]{2}\d{9}[A-Z]{2})\b", re.IGNORECASE)
+TRACKING_REGEX = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2}\d{9}[A-Z]{2})(?![A-Za-z0-9])", re.IGNORECASE)
 TRACKING_URL_REGEX = re.compile(r"listeNumerosLT=([A-Za-z0-9]+)", re.IGNORECASE)
 TRACKING_KEY_HINTS = (
     "tracking", "suivi", "chrono", "parcel", "skybill",
@@ -147,7 +147,7 @@ def get_woocommerce_order_notes(order_id):
 
 
 def extract_tracking_number(order_id, order_info, notes=None):
-    # 1. חיפוש ב-meta_data של ההזמנה
+    # 1. חיפוש ב-meta_data של ההזמנה לפי מפתחות מוכרים
     meta_data = order_info.get("meta_data", []) or []
     for meta in meta_data:
         key = str(meta.get("key", "")).lower()
@@ -158,13 +158,19 @@ def extract_tracking_number(order_id, order_info, notes=None):
             if found:
                 return found
 
-    # 2. חיפוש ב-customer_note
+    # 2. גיבוי: חיפוש תבנית של מספר מעקב בכל שדות ה-meta_data
+    for meta in meta_data:
+        found = _find_tracking_in_value(meta.get("value"), allow_plain_code=False)
+        if found:
+            return found
+
+    # 3. חיפוש ב-customer_note
     customer_note = str(order_info.get("customer_note", "") or "")
     found = _find_tracking_in_value(customer_note, allow_plain_code=False)
     if found:
         return found
 
-    # 3. חיפוש בהערות ההזמנה (Order Notes)
+    # 4. חיפוש בהערות ההזמנה (Order Notes)
     if notes is None:
         notes = get_woocommerce_order_notes(order_id)
     for note in notes:
@@ -192,14 +198,12 @@ def get_bovini_dates(order_id, order_info, notes=None):
     status_change_words = ("status", "statut", "état", "etat", "modifié", "changed")
     arrival_dt = None
 
-    # סריקת ההערות מהחדשה לישנה
     sorted_notes = sorted(
         notes,
         key=lambda n: str(n.get("date_created", "")),
         reverse=True
     )
 
-    # עדיפות להערת שינוי סטטוס ל-Bovini
     for note in sorted_notes:
         text_l = str(note.get("note", "") or "").lower()
         if "bovini" in text_l and any(w in text_l for w in status_change_words):
@@ -207,7 +211,6 @@ def get_bovini_dates(order_id, order_info, notes=None):
             if arrival_dt:
                 break
 
-    # אם לא נמצאה הערת שינוי סטטוס — כל הערה שמזכירה את Bovini
     if not arrival_dt:
         for note in sorted_notes:
             text_l = str(note.get("note", "") or "").lower()
@@ -216,7 +219,6 @@ def get_bovini_dates(order_id, order_info, notes=None):
                 if arrival_dt:
                     break
 
-    # גיבוי: תאריך עדכון ההזמנה האחרון
     if not arrival_dt:
         arrival_dt = parse_wc_datetime(order_info.get("date_modified")) or parse_wc_datetime(order_info.get("date_created"))
 
@@ -391,20 +393,27 @@ def send_whatsapp_video(to, video_url, caption=""):
 
 
 def send_whatsapp_template(to, template_name, variables):
-    if not ACCESS_TOKEN or not PHONE_NUMBER_ID:
-        print("WhatsApp Config Error: Missing ACCESS_TOKEN or PHONE_NUMBER_ID", flush=True)
-        return
+    clean_to = "".join(filter(str.isdigit, str(to or "")))
+    if not ACCESS_TOKEN or not PHONE_NUMBER_ID or not clean_to:
+        print(
+            f"WhatsApp Template Config Error: token={bool(ACCESS_TOKEN)}, "
+            f"phone_id={bool(PHONE_NUMBER_ID)}, to='{clean_to}'",
+            flush=True
+        )
+        return None
     url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{PHONE_NUMBER_ID}/messages"
     headers = {"Authorization": f"Bearer {ACCESS_TOKEN}", "Content-Type": "application/json"}
 
     cleaned_parameters = []
     for var in variables:
-        cleaned_val = str(var).replace("\n", " ").replace("\r", " ").strip()
+        cleaned_val = re.sub(r"\s+", " ", str(var or "")).strip()
+        if not cleaned_val:
+            cleaned_val = "-"
         cleaned_parameters.append({"type": "text", "text": cleaned_val[:1000]})
 
     payload = {
         "messaging_product": "whatsapp",
-        "to": to,
+        "to": clean_to,
         "type": "template",
         "template": {
             "name": template_name,
@@ -420,10 +429,13 @@ def send_whatsapp_template(to, template_name, variables):
 
     try:
         res = requests.post(url, json=payload, headers=headers, timeout=10)
-        if res.status_code >= 400:
-            print(f"WhatsApp Template API Error ({res.status_code}): {res.text}", flush=True)
+        print(f"Template send [{template_name}] to {clean_to} -> HTTP {res.status_code}: {res.text[:400]}", flush=True)
+        if res.status_code == 200:
+            return res.json().get("messages", [{}])[0].get("id")
+        return None
     except Exception as e:
         print(f"Erreur de connexion WhatsApp (template): {e}", flush=True)
+        return None
 
 
 def process_completed_ticket(from_number, ticket):
@@ -454,6 +466,7 @@ def process_completed_ticket(from_number, ticket):
 
     time.sleep(1)
 
+    print(f"Ticket completed. ADMIN_PHONE={ADMIN_PHONE!r}", flush=True)
     if ADMIN_PHONE:
         send_whatsapp_template(ADMIN_PHONE, "admin_alert_ticket", variables)
 
@@ -546,14 +559,22 @@ def verify():
 @app.route("/webhook", methods=["POST"])
 def message_received():
     data = request.get_json(silent=True) or {}
-    if not (
-        data.get("entry")
-        and data["entry"][0].get("changes")
-        and data["entry"][0]["changes"][0].get("value", {}).get("messages")
-    ):
+    entry = data.get("entry") or []
+    changes = entry[0].get("changes") if entry else []
+    value = changes[0].get("value", {}) if changes else {}
+
+    if not value.get("messages"):
+        statuses = value.get("statuses") or []
+        for st in statuses:
+            if st.get("status") == "failed" or st.get("errors"):
+                print(
+                    f"WhatsApp DELIVERY FAILED: to={st.get('recipient_id')}, "
+                    f"errors={st.get('errors')}",
+                    flush=True
+                )
         return make_response("EVENT_RECEIVED", 200)
 
-    message = data["entry"][0]["changes"][0]["value"]["messages"][0]
+    message = value["messages"][0]
     from_number = message["from"]
     msg_id = message.get("id")
 
@@ -655,13 +676,11 @@ def message_received():
             first_name = (billing.get("first_name") or "").strip()
             last_name = (billing.get("last_name") or "").strip()
             customer_full_name = f"{first_name} {last_name}".strip() or "Client"
-            # נשמר פנימית בלבד ל-Google Sheets ולא מוצג ללקוח מטעמי בטיחות
             customer_email = billing.get("email", "Non spécifié")
 
             line_items = order_info.get("line_items", []) or []
             products = [str(item.get("name", "")).strip() for item in line_items if item.get("name")]
 
-            # שליפת הערות פעם אחת רק אם צריך (Bovini או משלוח לבדיקת מספר מעקב)
             notes = None
             tracking_number = None
             arrival_str, deadline_str = None, None
@@ -674,8 +693,17 @@ def message_received():
                 notes = notes if notes is not None else get_woocommerce_order_notes(order_id)
                 tracking_number = extract_tracking_number(order_id, order_info, notes=notes)
                 if raw_status_lower == "completed" and not tracking_number:
-                    meta_keys = [m.get("key") for m in (order_info.get("meta_data") or [])]
+                    meta_list = order_info.get("meta_data") or []
+                    meta_keys = [m.get("key") for m in meta_list]
+                    bw_val = next((m.get("value") for m in meta_list if m.get("key") == "bw_parcel_point"), None)
+                    shipping_lines = order_info.get("shipping_lines") or []
                     print(f"Order #{order_id} completed without tracking. meta_keys={meta_keys}", flush=True)
+                    print(f"Order #{order_id} shipping_lines={str(shipping_lines)[:400]}", flush=True)
+                    print(f"Order #{order_id} bw_parcel_point={str(bw_val)[:400]}", flush=True)
+                    print(f"Order #{order_id} notes_count={len(notes)}", flush=True)
+                    for i, n in enumerate(notes):
+                        note_txt = str(n.get("note", "")).replace("\n", " ")
+                        print(f"  NOTE {i}: {note_txt[:250]}", flush=True)
 
             user_data["order_id"] = order_id
             user_data["customer_email"] = customer_email
@@ -692,7 +720,6 @@ def message_received():
             if tracking_number:
                 user_data["raw_info"] += f", Tracking: {tracking_number}"
 
-            # בניית הודעת פרטי ההזמנה (ללא מייל וללא המילה trouvée)
             success_msg = (
                 f"Bonjour {customer_full_name},\n"
                 f"Voici les informations de votre commande *#{order_id}* :\n"
