@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import base64
 import requests
 import threading  # ספריה לתהליכי רקע
 from datetime import datetime, timedelta
@@ -22,9 +23,10 @@ PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID")
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "MY_SECRET_TOKEN_123")
 ADMIN_PHONE = os.environ.get("ADMIN_PHONE")
 CLEAN_ADMIN_PHONE = "".join(filter(str.isdigit, str(ADMIN_PHONE or "")))
-GOOGLE_SHEET_URL = os.environ.get("GOOGLE_SHEET_URL")
-# כתובת לסנכרון קבוע של מצב השיחות והיסטוריית ההודעות (אופציונלי — מומלץ ל-Render Free)
+GOOGLE_SHEET_URL = (os.environ.get("GOOGLE_SHEET_URL") or "").strip()
+# כתובת לסנכרון קבוע של מצב השיחות ותמונות (אם לא הוגדר, ייעשה שימוש ב-GOOGLE_SHEET_URL רק לאחר אימות שהוא תומך ב-load_state)
 CHAT_STATE_SYNC_URL = os.environ.get("CHAT_STATE_SYNC_URL", "").strip()
+SYNC_URL = CHAT_STATE_SYNC_URL or GOOGLE_SHEET_URL
 CHAT_STATE_FILE = os.environ.get("CHAT_STATE_FILE", os.path.join(MEDIA_DIR, "chat_state.json"))
 GRAPH_API_VERSION = os.environ.get("GRAPH_API_VERSION", "v25.0")
 WATCH_VIDEO_URL = os.environ.get("WATCH_VIDEO_URL", "").strip()
@@ -52,7 +54,11 @@ CONVERSATION_HISTORY = {}   # היסטוריית שיחה לכל לקוח לצו
 
 STATE_LOCK = threading.RLock()
 _FILE_WRITE_LOCK = threading.Lock()
+_LOCAL_STATE_LOADED = False
 _STATE_LOADED = False
+_REMOTE_STATE_VERIFIED = False
+_LAST_LOAD_ATTEMPT = 0.0
+LOAD_RETRY_COOLDOWN_SEC = 60
 _SAVE_SEQ = 0
 
 MAX_HISTORY_PER_CLIENT = 30
@@ -267,6 +273,53 @@ def is_tsivot_watch(product_name):
     return False
 
 
+def upload_media_to_drive(content_bytes, filename, mime_type):
+    """מעלה תמונה לתיקיית BotPhotos ב-Google Drive דרך ה-Apps Script ומחזיר קישור קבוע."""
+    if not SYNC_URL:
+        return None
+    try:
+        encoded_b64 = base64.b64encode(content_bytes).decode("ascii")
+        res = requests.post(
+            SYNC_URL,
+            json={
+                "action": "upload_media",
+                "filename": filename,
+                "mime_type": mime_type or "image/jpeg",
+                "base64_data": encoded_b64,
+            },
+            headers={"Content-Type": "application/json"},
+            timeout=25,
+            allow_redirects=True
+        )
+        body = (res.text or "").strip()
+        if res.status_code != 200:
+            print(f"Drive upload HTTP {res.status_code}: {body[:250]}", flush=True)
+            return None
+        lower_head = body[:300].lower()
+        final_url = str(getattr(res, "url", "") or "").lower()
+        if "<html" in lower_head or "accounts.google.com" in final_url or "servicelogin" in lower_head:
+            print(
+                "Drive upload ERROR: Received Google login/HTML page instead of JSON. "
+                "Set Apps Script Web App access to 'Anyone' (or move to a personal Gmail account).",
+                flush=True
+            )
+            return None
+        if not body.startswith("{"):
+            print(f"Drive upload ERROR: Unexpected non-JSON response: {body[:200]}", flush=True)
+            return None
+        data = json.loads(body)
+        if data.get("status") == "success" and data.get("url"):
+            if data.get("sharing_warning"):
+                print(f"Drive upload WARNING: {data['sharing_warning']}", flush=True)
+            print(f"Uploaded media to Google Drive: {data['url']}", flush=True)
+            return data["url"]
+        print(f"Drive upload ERROR: {data}", flush=True)
+        return None
+    except Exception as e:
+        print(f"Drive upload Exception: {e}", flush=True)
+        return None
+
+
 def download_whatsapp_media(media_id, host_url):
     if not ACCESS_TOKEN:
         return "Aucun token configuré"
@@ -283,12 +336,30 @@ def download_whatsapp_media(media_id, host_url):
 
         media_res = requests.get(fb_url, headers=headers, timeout=15)
         if media_res.status_code == 200:
-            filename = f"photo_{media_id}_{int(time.time())}.jpg"
+            mime_type = (media_res.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+            ext_map = {
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+            }
+            ext = ext_map.get(mime_type, ".jpg")
+            filename = f"photo_{media_id}_{int(time.time())}{ext}"
+
+            # 1. ניסיון ראשון: שמירה קבועה ב-Google Drive (שורדת כיבוי ו-Deploy ב-Render)
+            drive_url = upload_media_to_drive(media_res.content, filename, mime_type)
+            if drive_url:
+                return drive_url
+
+            # 2. גיבוי בלבד: שמירה זמנית בדיסק של Render אם ההעלאה ל-Drive נכשלה
+            os.makedirs(MEDIA_DIR, exist_ok=True)
             filepath = os.path.join(MEDIA_DIR, filename)
             with open(filepath, "wb") as f:
                 f.write(media_res.content)
 
             render_host = normalize_public_host(host_url)
+            print(f"Falling back to temporary local media storage: {filepath}", flush=True)
             return f"{render_host}/media/{filename}"
         print(f"Media Download Error ({media_res.status_code}): {media_res.text}", flush=True)
         return f"Erreur téléch.: {media_res.status_code}"
@@ -556,42 +627,75 @@ def _apply_loaded_state(payload):
 
 
 def ensure_state_loaded():
-    global _STATE_LOADED
+    global _LOCAL_STATE_LOADED, _STATE_LOADED, _REMOTE_STATE_VERIFIED, _LAST_LOAD_ATTEMPT
+    load_local = False
+    load_remote = False
+    now_ts = time.time()
+
     with STATE_LOCK:
-        if _STATE_LOADED:
-            return
-        _STATE_LOADED = True
+        if not _LOCAL_STATE_LOADED:
+            _LOCAL_STATE_LOADED = True
+            load_local = True
+        if SYNC_URL and not _STATE_LOADED and (now_ts - _LAST_LOAD_ATTEMPT >= LOAD_RETRY_COOLDOWN_SEC):
+            _LAST_LOAD_ATTEMPT = now_ts
+            load_remote = True
 
-    try:
-        if os.path.exists(CHAT_STATE_FILE):
-            with open(CHAT_STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            _apply_loaded_state(data)
-            print("Loaded local chat state.", flush=True)
-    except Exception as e:
-        print(f"Local chat state load error: {e}", flush=True)
+    if load_local:
+        try:
+            if os.path.exists(CHAT_STATE_FILE):
+                with open(CHAT_STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                _apply_loaded_state(data)
+                print("Loaded local chat state.", flush=True)
+        except Exception as e:
+            print(f"Local chat state load error: {e}", flush=True)
 
-    if CHAT_STATE_SYNC_URL:
+    if load_remote:
         try:
             res = requests.get(
-                CHAT_STATE_SYNC_URL,
+                SYNC_URL,
                 params={"action": "load_state"},
-                timeout=6
+                timeout=12,
+                allow_redirects=True
             )
-            if res.status_code == 200 and res.text.strip():
-                remote_text = res.text.strip()
-                if remote_text.startswith("{"):
-                    remote_data = json.loads(remote_text)
-                    if (
-                        "state_json" in remote_data
-                        and isinstance(remote_data["state_json"], str)
-                        and remote_data["state_json"].strip().startswith("{")
-                    ):
-                        remote_data = json.loads(remote_data["state_json"])
+            remote_text = (res.text or "").strip()
+            if res.status_code != 200:
+                print(f"Remote state load HTTP {res.status_code}: {remote_text[:200]}", flush=True)
+                return
+
+            lower_head = remote_text[:300].lower()
+            final_url = str(getattr(res, "url", "") or "").lower()
+            if "<html" in lower_head or "accounts.google.com" in final_url or "servicelogin" in lower_head:
+                print(
+                    "Remote state load ERROR: Received Google login/HTML page instead of JSON. "
+                    "Set Apps Script Web App access to 'Anyone' (or move to a personal Gmail account).",
+                    flush=True
+                )
+                return
+
+            if remote_text.startswith("{"):
+                remote_data = json.loads(remote_text)
+                if (
+                    "state_json" in remote_data
+                    and isinstance(remote_data["state_json"], str)
+                    and remote_data["state_json"].strip().startswith("{")
+                ):
+                    remote_data = json.loads(remote_data["state_json"])
+                if isinstance(remote_data, dict):
                     _apply_loaded_state(remote_data)
-                    print("Loaded remote chat state from Google Sheets.", flush=True)
+                    with STATE_LOCK:
+                        _STATE_LOADED = True
+                        _REMOTE_STATE_VERIFIED = True
+                    print(
+                        f"Loaded remote chat state from Google Sheets "
+                        f"(recent={len(RECENT_CLIENTS)}, map={len(ADMIN_TICKET_MAP)}).",
+                        flush=True
+                    )
             else:
-                print(f"Remote state load HTTP {res.status_code}", flush=True)
+                print(
+                    f"Remote state load ERROR: Unexpected non-JSON response: {remote_text[:200]}",
+                    flush=True
+                )
         except Exception as e:
             print(f"Remote chat state load error: {e}", flush=True)
 
@@ -601,7 +705,9 @@ def _save_state_worker(seq, encoded):
         with STATE_LOCK:
             if seq != _SAVE_SEQ:
                 return
+            verified = _REMOTE_STATE_VERIFIED
         try:
+            os.makedirs(MEDIA_DIR, exist_ok=True)
             tmp_path = f"{CHAT_STATE_FILE}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(encoded)
@@ -609,18 +715,33 @@ def _save_state_worker(seq, encoded):
         except Exception as e:
             print(f"Local chat state save error: {e}", flush=True)
 
-        if CHAT_STATE_SYNC_URL:
+        target_sync_url = CHAT_STATE_SYNC_URL or (GOOGLE_SHEET_URL if verified else "")
+        if target_sync_url:
             try:
                 res = requests.post(
-                    CHAT_STATE_SYNC_URL,
+                    target_sync_url,
                     json={"action": "save_state", "state_json": encoded},
                     headers={"Content-Type": "application/json"},
-                    timeout=8
+                    timeout=12,
+                    allow_redirects=True
                 )
+                body = (res.text or "").strip()
                 if res.status_code >= 400:
-                    print(f"Remote state save HTTP ({res.status_code}): {res.text[:200]}", flush=True)
+                    print(f"Remote state save HTTP ({res.status_code}): {body[:200]}", flush=True)
+                elif "<html" in body[:300].lower() or "accounts.google.com" in str(getattr(res, "url", "") or "").lower():
+                    print("Remote state save ERROR: Received Google login/HTML page instead of JSON.", flush=True)
+                elif body.startswith("{"):
+                    parsed = json.loads(body)
+                    if parsed.get("status") == "error":
+                        print(f"Remote state save ERROR: {parsed}", flush=True)
             except Exception as e:
                 print(f"Remote chat state save error: {e}", flush=True)
+        elif GOOGLE_SHEET_URL and not verified:
+            print(
+                "Remote state save SKIPPED: load_state has not been verified yet "
+                "(check Apps Script deployment and 'Anyone' access).",
+                flush=True
+            )
 
 
 def schedule_save_state():
@@ -864,6 +985,23 @@ def process_completed_ticket(from_number, ticket):
         alert_msg_id = send_whatsapp_template(CLEAN_ADMIN_PHONE, "admin_alert_ticket", variables)
         register_admin_template_id(alert_msg_id)
         register_admin_map(alert_msg_id, from_number)
+    schedule_save_state()
+
+
+def forward_admin_chat_image_bg(from_number, media_id, caption, host_url, user_data):
+    media_url = download_whatsapp_media(media_id, host_url)
+    msg_display = f"[תמונה: {media_url}]"
+    if caption:
+        msg_display += f" - כיתוב: {caption}"
+    append_conversation_message(from_number, "client", msg_display)
+
+    if CLEAN_ADMIN_PHONE:
+        fwd_text = format_conversation_summary(from_number)
+        fwd_msg_id = send_whatsapp_message(CLEAN_ADMIN_PHONE, fwd_text)
+        if not fwd_msg_id:
+            fwd_msg_id = send_admin_template_fallback(from_number, user_data)
+        register_admin_map(fwd_msg_id, from_number)
+
     schedule_save_state()
 
 
@@ -1118,10 +1256,14 @@ def message_received():
 
         if message.get("type") == "image":
             caption = (message["image"].get("caption") or "").strip()
-            media_url = download_whatsapp_media(message["image"]["id"], normalize_public_host(request.host_url))
-            msg_display = f"[תמונה: {media_url}]"
-            if caption:
-                msg_display += f" - כיתוב: {caption}"
+            media_id = message["image"]["id"]
+            current_host_url = normalize_public_host(request.host_url)
+            threading.Thread(
+                target=forward_admin_chat_image_bg,
+                args=(from_number, media_id, caption, current_host_url, dict(user_data)),
+                daemon=True
+            ).start()
+            return make_response("EVENT_RECEIVED", 200)
         elif text_body:
             msg_display = text_body
         else:
